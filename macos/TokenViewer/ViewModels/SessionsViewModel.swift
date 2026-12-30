@@ -48,6 +48,8 @@ final class SessionsViewModel: ObservableObject {
 
     private let pageSize: Int32 = 500
     private var hasStarted = false
+    private var loadTask: Task<Void, Never>?
+    private var validationTask: Task<Void, Never>?
     private var loadGeneration = 0
     private var cwdValidationGeneration = 0
 
@@ -167,11 +169,14 @@ final class SessionsViewModel: ObservableObject {
         let generation = loadGeneration
         let source = selectedAgent
         isLoading = true
-        Task.detached { [weak self] in
+        loadTask?.cancel()
+        validationTask?.cancel()
+        loadTask = Task.detached { [weak self] in
             let count = CoreBridge.shared.sessionsCount(source: source)
             var rows: [SessionEntry] = []
             var offset: Int32 = 0
             while rows.count < count {
+                guard !Task.isCancelled else { return }
                 guard let data = CoreBridge.shared.sessionsList(
                     source: source,
                     offset: offset,
@@ -183,7 +188,7 @@ final class SessionsViewModel: ObservableObject {
                 offset += Int32(page.count)
                 if page.count < Int(self?.pageSize ?? 500) { break }
             }
-            await MainActor.run { [weak self] in
+            await MainActor.run { [weak self, rows] in
                 guard let self, generation == self.loadGeneration else { return }
                 self.isLoading = false
                 self.totalCount = count
@@ -207,17 +212,19 @@ final class SessionsViewModel: ObservableObject {
     private func scheduleCWDValidation(for rows: [SessionEntry], loadGeneration: Int) {
         cwdValidationGeneration &+= 1
         let validationGeneration = cwdValidationGeneration
-        Task.detached { [weak self] in
+        validationTask?.cancel()
+        validationTask = Task.detached(priority: .utility) { [weak self] in
             var validity: [String: Bool] = [:]
             var contexts: [String: SessionLaunchContext] = [:]
             validity.reserveCapacity(rows.count)
             for row in rows {
+                guard !Task.isCancelled else { return }
                 validity[row.id] = SessionLaunchService.isCWDUsable(row.cwd)
                 if row.source == "codex" {
                     contexts[row.id] = SessionLaunchService.launchContext(for: row)
                 }
             }
-            await MainActor.run { [weak self] in
+            await MainActor.run { [weak self, validity, contexts] in
                 guard let self,
                       loadGeneration == self.loadGeneration,
                       validationGeneration == self.cwdValidationGeneration else { return }
@@ -231,13 +238,19 @@ final class SessionsViewModel: ObservableObject {
 
     func rename(_ session: SessionEntry, to newTitle: String) {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard CoreBridge.shared.sessionsRename(id: session.id, title: trimmed) else {
-            ToastCenter.shared.error(L10n.shared.sessionRenameFailed)
-            return
+        Task {
+            let saved = await Task.detached {
+                CoreBridge.shared.sessionsRename(id: session.id, title: trimmed)
+            }.value
+            guard saved else {
+                ToastCenter.shared.error(L10n.shared.sessionRenameFailed)
+                return
+            }
+            if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[idx].custom_title = trimmed.isEmpty ? nil : trimmed
+            }
+            if isLoading { reload(reset: true) }
+            ToastCenter.shared.success(L10n.shared.sessionRenamed)
         }
-        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
-            sessions[idx].custom_title = trimmed.isEmpty ? nil : trimmed
-        }
-        ToastCenter.shared.success(L10n.shared.sessionRenamed)
     }
 }

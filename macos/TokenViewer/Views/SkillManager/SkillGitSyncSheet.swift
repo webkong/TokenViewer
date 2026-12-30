@@ -63,9 +63,9 @@ struct SkillGitSyncSheet: View {
         SkillGitProvider(rawValue: providerRaw) ?? .github
     }
 
-    private var tokenSaved: Bool {
-        !currentToken.isEmpty
-    }
+    @State private var tokenSaved = false
+    @State private var loadingConfig = true
+    @State private var savingConfig = false
 
     private var repoPlaceholder: String {
         if provider == .other {
@@ -75,7 +75,7 @@ struct SkillGitSyncSheet: View {
     }
 
     private var isBusy: Bool {
-        viewModel.syncTaskBusy || viewModel.gitStatusName == "pushing" || viewModel.gitStatusName == "pulling"
+        loadingConfig || savingConfig || viewModel.syncTaskBusy || viewModel.gitStatusName == "pushing" || viewModel.gitStatusName == "pulling"
     }
 
     private var isSyncBlocked: Bool {
@@ -101,10 +101,7 @@ struct SkillGitSyncSheet: View {
                             Text(l10n.skillSyncLegacyConflict).foregroundStyle(.red)
                         }
                         Button {
-                            guard viewModel.applyGitConfig(remoteURL: repoURL, platform: provider.key,
-                                token: currentToken, gitBranch: syncGitBranch,
-                                userName: storedGitUserName, userEmail: storedGitUserEmail) else { return }
-                            viewModel.runSyncTask("prepare", filterPayload: syncFilterPayload())
+                            applyConfig(showToast: false, prepare: true)
                         } label: {
                             Label(l10n.skillSyncPrepare, systemImage: "arrow.triangle.2.circlepath")
                                 .frame(maxWidth: .infinity)
@@ -161,12 +158,23 @@ struct SkillGitSyncSheet: View {
         .sheet(item: $editingConflict) { conflict in
             SkillSyncConflictEditor(conflict: conflict, viewModel: viewModel)
         }
-        .onAppear {
-            loadConfig()
+        .task {
+            await loadConfig()
+            guard !Task.isCancelled else { return }
+            loadingConfig = false
             viewModel.refreshGitStatus()
             checkConnectivity()
             viewModel.runSyncTask("load")
             showSettings = repoURL.isEmpty
+        }
+        .task(id: "\(providerRaw)-\(showAuthSheet)-\(loadingConfig)") {
+            guard !loadingConfig, !showAuthSheet else { return }
+            let key = provider.key
+            tokenSaved = false
+            let saved = await Task.detached {
+                !(KeychainManager.shared.gitToken(for: key) ?? "").isEmpty
+            }.value
+            if !Task.isCancelled { tokenSaved = saved }
         }
     }
 
@@ -569,24 +577,30 @@ struct SkillGitSyncSheet: View {
         }
     }
 
-    private func applyConfig(showToast: Bool, userName: String? = nil, userEmail: String? = nil) {
-        let token = currentToken
-        guard viewModel.applyGitConfig(
-            remoteURL: repoURL,
-            platform: provider.key,
-            token: token,
-            gitBranch: syncGitBranch,
-            userName: userName ?? storedGitUserName,
-            userEmail: userEmail ?? storedGitUserEmail
-        ) else { return }
-        viewModel.refreshGitStatus()
-        if showToast {
-            ToastCenter.shared.success(l10n.toastSaved)
+    private func applyConfig(showToast: Bool, userName: String? = nil, userEmail: String? = nil,
+                             prepare: Bool = false) {
+        guard !savingConfig else { return }
+        savingConfig = true
+        let key = provider.key
+        let url = repoURL
+        let branch = syncGitBranch
+        let name = userName ?? storedGitUserName
+        let email = userEmail ?? storedGitUserEmail
+        let filter = prepare ? syncFilterPayload() : nil
+        Task {
+            defer { savingConfig = false }
+            let token = await Task.detached { KeychainManager.shared.gitToken(for: key) ?? "" }.value
+            guard await viewModel.applyGitConfig(remoteURL: url, platform: key, token: token,
+                gitBranch: branch, userName: name, userEmail: email) else { return }
+            if prepare { viewModel.runSyncTask("prepare", filterPayload: filter) }
+            else { viewModel.refreshGitStatus() }
+            if showToast { ToastCenter.shared.success(l10n.toastSaved) }
         }
     }
 
-    private func loadConfig() {
-        guard let data = CoreBridge.shared.skillsGetConfig() else { return }
+    private func loadConfig() async {
+        let payload = await Task.detached { CoreBridge.shared.skillsGetConfig() }.value
+        guard !Task.isCancelled, let data = payload else { return }
         struct Config: Codable {
             let gitRemoteUrl: String
             let gitPlatform: String
@@ -850,6 +864,7 @@ struct SkillAuthSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var l10n = L10n.shared
 
+    @State private var loadingIdentity = true
     @State private var showTokenHelp = false
     @State private var tokenGithub = ""
     @State private var tokenGitlab = ""
@@ -990,9 +1005,22 @@ struct SkillAuthSheet: View {
         .frame(width: 420, height: 535)
         .clearInitialFocus(trigger: provider)
         .clearFocusOnOutsideClick()
-        .onAppear {
-            loadTokensFromKeychain()
-            loadGitIdentityConfig()
+        .disabled(loadingIdentity)
+        .task {
+            let (github, gitlab, other, config) = await Task.detached {
+                let store = KeychainManager.shared
+                return (store.getToken(for: "github") ?? "", store.getToken(for: "gitlab") ?? "",
+                        store.getToken(for: "other") ?? "", CoreBridge.shared.skillsGetConfig())
+            }.value
+            guard !Task.isCancelled else { return }
+            tokenGithub = github
+            tokenGitlab = gitlab
+            tokenOther = other
+            tokenSavedGithub = !github.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            tokenSavedGitlab = !gitlab.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            tokenSavedOther = !other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if let config { loadGitIdentityConfig(config) }
+            loadingIdentity = false
         }
     }
 
@@ -1039,17 +1067,7 @@ struct SkillAuthSheet: View {
         return l10n.gitDefaultIdentityMissing
     }
 
-    private func loadTokensFromKeychain() {
-        tokenGithub = KeychainManager.shared.getToken(for: "github") ?? ""
-        tokenGitlab = KeychainManager.shared.getToken(for: "gitlab") ?? ""
-        tokenOther = KeychainManager.shared.getToken(for: "other") ?? ""
-        tokenSavedGithub = !tokenGithub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        tokenSavedGitlab = !tokenGitlab.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        tokenSavedOther = !tokenOther.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func loadGitIdentityConfig() {
-        guard let data = CoreBridge.shared.skillsGetConfig() else { return }
+    private func loadGitIdentityConfig(_ data: Data) {
         struct Config: Codable {
             let gitUserName: String?
             let gitUserEmail: String?

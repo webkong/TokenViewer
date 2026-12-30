@@ -1119,6 +1119,7 @@ struct SettingsView: View {
                 } else {
                     let preview = try await CoreBridge.shared.deviceSyncPreviewPull(enabledAgentIds: enabledIds)
                     _ = try await DeviceSyncApplyCoordinator.shared.apply(previewToken: preview.previewToken)
+                    viewModel.refreshAll()
                     deviceSyncDiagnosticSuccess = true
                 }
             } catch {
@@ -1357,6 +1358,7 @@ struct SettingsView: View {
 
     // MARK: Skills
 
+    @State private var skillsRootBusy = false
     @State private var skillsSourceRoot: String = ""
     /// Last value loaded from/saved to the backend, used as "old path" for the move prompt on save.
     @State private var lastSavedSkillsSourceRoot: String = ""
@@ -1416,6 +1418,7 @@ struct SettingsView: View {
                     }
                     .tvActionButton(.primary)
                 }
+                .disabled(skillsRootBusy)
             }
             .padding(.bottom, 6)
 
@@ -1466,11 +1469,8 @@ struct SettingsView: View {
                     } else if FileManager.default.fileExists(atPath: standardizedSkillsPath(newPath)) {
                         pendingSkillsOverwriteOldPath = oldPath
                         pendingSkillsOverwriteNewPath = newPath
-                    } else if moveSkills(from: oldPath, to: newPath, overwrite: false) {
-                        saveSkillsSourceRoot(
-                            newPath,
-                            successMessage: l10n.skillsMoveSuccess
-                        )
+                    } else {
+                        saveSkillsSourceRoot(newPath, moveFrom: oldPath)
                     }
                 }
                 pendingSkillsMoveOldPath = nil
@@ -1494,12 +1494,7 @@ struct SettingsView: View {
             Button(l10n.skillsOverwritePromptConfirm, role: .destructive) {
                 if let oldPath = pendingSkillsOverwriteOldPath {
                     let newPath = pendingSkillsOverwriteNewPath
-                    if moveSkills(from: oldPath, to: newPath, overwrite: true) {
-                        saveSkillsSourceRoot(
-                            newPath,
-                            successMessage: l10n.skillsMoveSuccess
-                        )
-                    }
+                    saveSkillsSourceRoot(newPath, moveFrom: oldPath, overwrite: true)
                 }
                 pendingSkillsOverwriteOldPath = nil
             }
@@ -1512,18 +1507,20 @@ struct SettingsView: View {
     }
 
     private func loadSkillsConfig() {
-        Task.detached {
-            guard let data = CoreBridge.shared.skillsGetConfig() else { return }
+        guard !skillsRootBusy else { return }
+        skillsRootBusy = true
+        Task {
+            defer { skillsRootBusy = false }
+            let payload = await Task.detached { CoreBridge.shared.skillsGetConfig() }.value
+            guard let data = payload else { return }
             struct Config: Codable {
                 let sourceRoot: String
             }
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             guard let config = try? decoder.decode(Config.self, from: data) else { return }
-            await MainActor.run {
-                skillsSourceRoot = config.sourceRoot
-                lastSavedSkillsSourceRoot = config.sourceRoot
-            }
+            skillsSourceRoot = config.sourceRoot
+            lastSavedSkillsSourceRoot = config.sourceRoot
         }
     }
 
@@ -1545,27 +1542,43 @@ struct SettingsView: View {
         }
     }
 
-    private func saveSkillsSourceRoot(
-        _ path: String,
-        successMessage: String? = nil
-    ) {
-        guard (try? SkillPathPolicy.absolutePath(path)) != nil else {
+    private func saveSkillsSourceRoot(_ path: String, moveFrom oldPath: String? = nil, overwrite: Bool = false) {
+        guard !skillsRootBusy else { return }
+        guard let destination = try? SkillPathPolicy.absolutePath(path),
+              let data = try? JSONEncoder().encode(["source_root": path]) else {
             ToastCenter.shared.error(l10n.skillPathInvalid)
             return
         }
-        let payload: [String: String] = ["source_root": path]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let resultData = CoreBridge.shared.skillsSetGitConfig(data),
-              let result = try? JSONDecoder().decode(SkillOperationResult.self, from: resultData),
-              result.ok else {
-            ToastCenter.shared.error(l10n.toastSaveFailed)
+        let source = oldPath.flatMap { try? SkillPathPolicy.absolutePath($0) }
+        if oldPath != nil && source == nil {
+            ToastCenter.shared.error(l10n.skillPathInvalid)
             return
         }
-
-        lastSavedSkillsSourceRoot = path
-        agentRegistry.reload()
-        SkillManagerViewModel.shared.refresh()
-        ToastCenter.shared.success(successMessage ?? l10n.toastSaved)
+        if let source, source == destination || skillsPathsAreNested(source, destination) {
+            ToastCenter.shared.error(l10n.skillsMoveFailed)
+            return
+        }
+        skillsRootBusy = true
+        Task {
+            defer { skillsRootBusy = false }
+            let result = await Task.detached {
+                var moved = false
+                let response = CoreBridge.shared.skillsSetGitConfig(data) {
+                    guard let source else { return true }
+                    moved = Self.moveSkills(from: source, to: destination, overwrite: overwrite)
+                    return moved
+                }
+                let saved = response.flatMap { try? JSONDecoder().decode(SkillOperationResult.self, from: $0) }
+                return (moved, saved?.ok == true)
+            }.value
+            guard result.1 else {
+                ToastCenter.shared.error(source != nil && !result.0 ? l10n.skillsMoveFailed : l10n.toastSaveFailed)
+                return
+            }
+            lastSavedSkillsSourceRoot = path
+            SkillManagerViewModel.shared.refresh()
+            ToastCenter.shared.success(result.0 ? l10n.skillsMoveSuccess : l10n.toastSaved)
+        }
     }
 
     private func standardizedSkillsPath(_ path: String) -> String {
@@ -1580,38 +1593,22 @@ struct SettingsView: View {
 
     /// Moves the entire previous source root to the newly saved path. The destination
     /// is replaced only after the user confirms the destructive overwrite prompt.
-    private func moveSkills(from oldRawPath: String, to newRawPath: String, overwrite: Bool) -> Bool {
+    nonisolated private static func moveSkills(from oldPath: String, to newPath: String, overwrite: Bool) -> Bool {
         let fm = FileManager.default
-        guard let oldPath = try? SkillPathPolicy.absolutePath(oldRawPath),
-              let newPath = try? SkillPathPolicy.absolutePath(newRawPath) else {
-            ToastCenter.shared.error(l10n.skillPathInvalid)
-            return false
-        }
         let oldURL = URL(fileURLWithPath: oldPath, isDirectory: true)
         let newURL = URL(fileURLWithPath: newPath, isDirectory: true)
-
         var isDir: ObjCBool = false
-        guard !skillsPathsAreNested(oldPath, newPath),
-              fm.fileExists(atPath: oldURL.path, isDirectory: &isDir),
-              isDir.boolValue else {
-            ToastCenter.shared.error(l10n.skillsMoveFailed)
-            return false
-        }
-
+        guard fm.fileExists(atPath: oldPath, isDirectory: &isDir), isDir.boolValue else { return false }
         do {
             try fm.createDirectory(at: newURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if overwrite {
-                try fm.replaceItemAt(newURL, withItemAt: oldURL)
+                _ = try fm.replaceItemAt(newURL, withItemAt: oldURL)
             } else {
-                guard !fm.fileExists(atPath: newURL.path) else {
-                    ToastCenter.shared.error(l10n.skillsMoveFailed)
-                    return false
-                }
+                guard !fm.fileExists(atPath: newPath) else { return false }
                 try fm.moveItem(at: oldURL, to: newURL)
             }
             return true
         } catch {
-            ToastCenter.shared.error(l10n.skillsMoveFailed)
             return false
         }
     }

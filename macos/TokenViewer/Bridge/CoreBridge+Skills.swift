@@ -53,8 +53,13 @@ extension CoreBridge {
         callSkills { tt_skills_get_config($0) }
     }
 
-    func skillsSetGitConfig(_ payload: Data) -> Data? {
-        callSkillsWithJSON(payload) { tt_skills_set_git_config($0, $1) }
+    func skillsSetGitConfig(_ payload: Data, beforeSave: (() -> Bool)? = nil) -> Data? {
+        // Directory moves and the corresponding configuration update must
+        // not interleave with a Git operation or another Skills scan.
+        callSkillsWithJSON(payload) { handle, json in
+            guard beforeSave?() != false else { return nil }
+            return tt_skills_set_git_config(handle, json)
+        }
     }
 
     func skillsAddCustomAgent(_ payload: Data) -> Data? {

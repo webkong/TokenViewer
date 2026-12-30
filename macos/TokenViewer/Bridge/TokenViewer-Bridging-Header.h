@@ -4,8 +4,16 @@
 #include <stdint.h>
 
 typedef struct CoreHandle CoreHandle;
+typedef struct ScanHandle ScanHandle;
+
+ScanHandle* _Nullable tt_scan_open(const CoreHandle* _Nullable handle);
+char* _Nullable tt_scan_usage(ScanHandle* _Nonnull handle, int32_t rebuild);
+char* _Nullable tt_scan_sessions(ScanHandle* _Nonnull handle);
+void tt_scan_close(ScanHandle* _Nonnull handle);
 
 CoreHandle* _Nullable tt_init(const char* _Nonnull db_path);
+char* _Nullable tt_read_snapshot(const char* _Nonnull path, const char* _Nonnull json);
+char* _Nullable tt_agent_metadata(CoreHandle* _Nullable handle);
 char* _Nullable tt_sync_all(CoreHandle* _Nullable handle);
 char* _Nullable tt_get_codex_homes(CoreHandle* _Nullable handle, int32_t force);
 char* _Nullable tt_set_codex_additional_homes(CoreHandle* _Nullable handle, const char* _Nonnull json);

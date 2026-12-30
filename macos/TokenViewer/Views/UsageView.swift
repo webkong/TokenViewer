@@ -125,7 +125,7 @@ struct UsageView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { viewModel.sync() }
+        .onAppear { viewModel.syncIfStale() }
     }
 
     @ViewBuilder
@@ -220,7 +220,7 @@ struct UsageView: View {
 
     private var rangeSelector: some View {
         HStack(alignment: .center, spacing: 10) {
-            Picker("Range", selection: $viewModel.selectedRange) {
+            Picker("Range", selection: Binding(get: { viewModel.selectedRange }, set: viewModel.selectRange)) {
                 ForEach(UsageViewModel.TimeRange.allCases, id: \.self) { range in
                     Text(range.localizedTitle).tag(range)
                 }
@@ -229,7 +229,6 @@ struct UsageView: View {
             .labelsHidden()
             .controlSize(.large)
             .frame(maxWidth: 560)
-            .onChange(of: viewModel.selectedRange) { viewModel.refresh() }
 
             if viewModel.selectedRange == .custom {
                 CustomRangePicker(

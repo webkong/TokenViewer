@@ -36,6 +36,19 @@ impl Database {
         Ok(db)
     }
 
+    /// Open the already migrated database for the serialized background scanner.
+    pub(crate) fn open_scanner(path: &Path) -> SqlResult<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        Ok(Self { conn })
+    }
+
+    /// Independent WAL reader. Never run migrations or change journal mode here.
+    pub fn open_read_only(path: &Path) -> SqlResult<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { conn })
+    }
+
     /// Access the underlying connection for use by skills module.
     pub fn conn(&self) -> &Connection {
         &self.conn
@@ -565,36 +578,31 @@ impl Database {
     /// Project totals are intentionally unbounded by the dashboard date filter.
     pub fn query_project_usage(&self) -> SqlResult<Vec<ProjectUsageEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT project_key, MAX(project_ref), SUM(total_tokens)
-             FROM usage
-             WHERE project_key != ''
-             GROUP BY project_key
-             ORDER BY SUM(total_tokens) DESC",
+            "WITH per_source AS (
+                SELECT project_key, source, MAX(project_ref) AS ref, SUM(total_tokens) AS tokens
+                FROM usage WHERE project_key != '' GROUP BY project_key, source
+             )
+             SELECT project_key, MAX(ref) OVER (PARTITION BY project_key),
+                    SUM(tokens) OVER (PARTITION BY project_key) AS total, source, tokens
+             FROM per_source ORDER BY total DESC, project_key, tokens DESC, source",
         )?;
-        let base = stmt
-            .query_map([], |row| {
-                Ok(ProjectUsageEntry {
-                    project_key: row.get(0)?,
+        let mut projects: Vec<ProjectUsageEntry> = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if projects.last().map(|p| &p.project_key) != Some(&key) {
+                projects.push(ProjectUsageEntry {
+                    project_key: key,
                     project_ref: row.get(1)?,
                     total_tokens: row.get::<_, i64>(2)? as u64,
                     sources: Vec::new(),
-                })
-            })?
-            .collect::<SqlResult<Vec<_>>>()?;
-
-        let mut source_stmt = self.conn.prepare(
-            "SELECT source FROM usage
-             WHERE project_key = ?1 AND total_tokens > 0
-             GROUP BY source ORDER BY SUM(total_tokens) DESC",
-        )?;
-        base.into_iter()
-            .map(|mut entry| {
-                entry.sources = source_stmt
-                    .query_map(params![entry.project_key], |row| row.get(0))?
-                    .collect::<SqlResult<Vec<_>>>()?;
-                Ok(entry)
-            })
-            .collect()
+                });
+            }
+            if row.get::<_, i64>(4)? > 0 {
+                projects.last_mut().unwrap().sources.push(row.get(3)?);
+            }
+        }
+        Ok(projects)
     }
 
     /// Aggregate full token columns grouped by (source, model) for a range.
@@ -824,8 +832,9 @@ impl Database {
     /// Upsert a discovered session. `custom_title` is deliberately NOT
     /// overwritten on conflict so a user's rename survives rescans.
     pub fn upsert_session(&self, session: &Session) -> SqlResult<()> {
-        self.conn.execute(
-            "INSERT INTO sessions (
+        self.conn
+            .prepare_cached(
+                "INSERT INTO sessions (
                 id, source, cwd, project, title, custom_title, first_user_message,
                 started_at, last_active_at, file_path, codex_home, model,
                 total_tokens, total_cost_usd, turn_count, edit_count,
@@ -849,7 +858,8 @@ impl Database {
                 edit_count = excluded.edit_count,
                 duration_seconds = excluded.duration_seconds,
                 updated_at = datetime('now')",
-            params![
+            )?
+            .execute(params![
                 session.id,
                 session.source,
                 session.cwd,
@@ -867,8 +877,7 @@ impl Database {
                 session.turn_count,
                 session.edit_count,
                 session.duration_seconds,
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 

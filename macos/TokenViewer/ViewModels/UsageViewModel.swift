@@ -120,10 +120,7 @@ class UsageViewModel: ObservableObject {
     @Published var panelCards: [PanelCard] = []
     @Published var isLoading = false
     @Published private(set) var syncErrors: [String] = []
-    @Published var selectedRange: TimeRange = .week
-    /// True until the initial range auto-selection (today vs yesterday, based on
-    /// whether today has any data yet) has run once. Prevents that one-time
-    /// auto-selection from overriding a range the user has since chosen manually.
+    @Published private(set) var selectedRange: TimeRange = .week
     private var hasAppliedDefaultRange = false
     /// Custom range bounds (local calendar days), used when selectedRange == .custom.
     @Published var customFrom: Date = AppTime.localCalendar.date(byAdding: .day, value: -29, to: AppTime.localStartOfDay(for: Date())) ?? Date()
@@ -170,10 +167,22 @@ class UsageViewModel: ObservableObject {
 
     private let decoder = JSONDecoder()
 
-    init() {
-        // Auto-sync on first load
-        sync()
+    private var pendingStartupSync: (() -> Void)?
+    private var isSyncing = false
+
+    func start(rebuild: Bool, onRebuilt: @escaping () -> Void) {
+        // Give the first cached snapshot priority over CPU-intensive parsing.
+        pendingStartupSync = { [weak self] in
+            self?.runSync(rebuild: rebuild, showToast: false, onRebuilt: onRebuilt)
+        }
+        refreshAll()
         startAutoSync()
+    }
+
+    func selectRange(_ range: TimeRange) {
+        hasAppliedDefaultRange = true
+        selectedRange = range
+        refresh()
     }
 
     private var syncTimer: Timer?
@@ -198,96 +207,125 @@ class UsageViewModel: ObservableObject {
         }
     }
 
-    /// Query the database off the main thread, then publish on the main actor (H7).
-    /// A generation token guards against out-of-order results when the range is
-    /// switched rapidly (e.g. week→month→week): only the latest refresh applies.
+    private struct Dashboard: Decodable {
+        let summary: UsageSummary
+        let trend: [DailyPoint]
+        let models: [ModelEntry]
+        let daily: [DailyPoint]?
+    }
+
+    private struct HistoryDetails: Decodable {
+        let projects: [ProjectUsageEntry]
+        let heatmap: [HeatmapPoint]
+    }
+
     private var refreshToken = 0
-    func refresh() {
-        isLoading = true
-        refreshToken &+= 1
-        let token = refreshToken
-        let needsDefaultRangeCheck = !hasAppliedDefaultRange
-        Task.detached { [weak self] in
-            // One-time default range selection: prefer "Today" once today has any
-            // data, otherwise fall back to "Yesterday" so the dashboard doesn't
-            // open on an empty day right after midnight. Runs once per app launch,
-            // resolved before the main query so we never fetch a range we're about
-            // to discard, and never overrides a range the user has since picked.
-            var resolvedDefaultRange: UsageViewModel.TimeRange?
-            if needsDefaultRangeCheck {
-                let todayRange = AppTime.trailingLocalDays(1)
-                let todayData = CoreBridge.shared.querySummary(from: todayRange.from, to: todayRange.to)
-                let todaySummary = todayData.flatMap { try? JSONDecoder().decode(UsageSummary.self, from: $0) }
-                let hasData = (todaySummary?.total_tokens ?? 0) > 0
-                resolvedDefaultRange = hasData ? .today : .yesterday
-            }
+    private var historyToken = 0
+    private var historyDay: String?
+    private var rangeTask: Task<Void, Never>?
 
-            let (_, from, to, useHourly, trendAgent) = await MainActor.run { [weak self] () -> (UsageViewModel.TimeRange, String, String, Bool, String) in
-                guard let self else { return (.week, "", "", false, "") }
-                if let defaultRange = resolvedDefaultRange, !self.hasAppliedDefaultRange {
-                    self.hasAppliedDefaultRange = true
-                    self.selectedRange = defaultRange
-                }
-                let range = self.selectedRange
-                let (from, to) = self.dateRange(for: range)
-                return (range, from, to, self.isHourlyView, self.selectedTrendAgent)
-            }
-
-            let summaryData = CoreBridge.shared.querySummary(from: from, to: to)
-            let dailyData: Data?
-            if trendAgent.isEmpty {
-                dailyData = useHourly
-                    ? CoreBridge.shared.queryHourly(from: from, to: to)
-                    : CoreBridge.shared.queryDaily(from: from, to: to)
-            } else {
-                dailyData = CoreBridge.shared.queryAgentTrend(
-                    from: from,
-                    to: to,
-                    source: trendAgent,
-                    hourly: useHourly
-                )
-            }
-            let modelData = CoreBridge.shared.queryModelBreakdown(from: from, to: to)
-            let allRange = AppTime.allUsage()
-            let allDailyData = CoreBridge.shared.queryDaily(from: allRange.from, to: allRange.to)
-            let projectData = CoreBridge.shared.queryProjectUsage()
-            let heatmapData = CoreBridge.shared.queryHeatmap(weeks: 53)
-            let cards = Self.fetchPanelCards()
+    /// Projects and heatmap depend on usage changes, never on the selected range.
+    func refreshAll() {
+        historyToken &+= 1
+        let token = historyToken
+        refreshPrices()
+        Task.detached(priority: .utility) { [weak self] in
+            guard let data = CoreBridge.shared.historyDetails(),
+                  let details = try? JSONDecoder().decode(HistoryDetails.self, from: data) else { return }
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                // Discard stale results from a superseded refresh.
-                guard token == self.refreshToken else { return }
-                if let d = summaryData { self.summary = try? self.decoder.decode(UsageSummary.self, from: d) }
-                if let d = dailyData { self.dailyUsage = (try? self.decoder.decode([DailyPoint].self, from: d)) ?? [] }
-                if let d = allDailyData { self.allDailyUsage = (try? self.decoder.decode([DailyPoint].self, from: d)) ?? [] }
-                if let d = projectData { self.projectUsage = (try? self.decoder.decode([ProjectUsageEntry].self, from: d)) ?? [] }
-                if let d = modelData { self.modelBreakdown = (try? self.decoder.decode([ModelEntry].self, from: d)) ?? [] }
-                if let d = heatmapData { self.heatmap = (try? self.decoder.decode([HeatmapPoint].self, from: d)) ?? [] }
-                self.panelCards = cards
-                self.isLoading = false
+                guard let self, self.historyToken == token else { return }
+                self.projectUsage = details.projects
+                self.heatmap = details.heatmap
             }
         }
     }
 
-    /// Build the 4 period summary cards (Today / 7D / 30D / Total) for the menu-bar panel.
-    nonisolated private static func fetchPanelCards() -> [PanelCard] {
+    func refreshPrices() {
+        historyDay = nil
+        refresh()
+    }
+
+    /// Reads use independent WAL snapshots, including while a scan is running.
+    /// Only the most recent selection may publish or finish the startup phase.
+    func refresh() {
+        isLoading = true
+        refreshToken &+= 1
+        let token = refreshToken
+        rangeTask?.cancel()
         let now = Date()
-        func summary(_ range: UsageQueryRange) -> UsageSummary? {
-            CoreBridge.shared.querySummary(from: range.from, to: range.to)
-                .flatMap { try? JSONDecoder().decode(UsageSummary.self, from: $0) }
+        let day = AppTime.localDayKey(for: now)
+        let history = historyDay == day ? nil : AppTime.allUsage(through: now)
+        let chooseDefault = !hasAppliedDefaultRange
+        let (from, to) = dateRange(for: chooseDefault ? .today : selectedRange)
+        let hourly = chooseDefault || isHourlyView
+        let source = selectedTrendAgent
+        rangeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            func load(_ start: String, _ end: String, history: UsageQueryRange?) -> Dashboard? {
+                guard !Task.isCancelled,
+                      let data = CoreBridge.shared.dashboard(from: start, to: end, hourly: hourly,
+                                                             source: source, history: history) else { return nil }
+                return try? JSONDecoder().decode(Dashboard.self, from: data)
+            }
+            let first = load(from, to, history: history)
+            let useYesterday = chooseDefault && first?.summary.total_tokens == 0
+            let result: Dashboard?
+            if useYesterday {
+                let yesterday = AppTime.yesterdayLocalDay(now: now)
+                result = load(yesterday.from, yesterday.to, history: nil)
+            } else {
+                result = first
+            }
+            guard !Task.isCancelled else { return }
+            let cards = first?.daily.map { Self.panelCards(from: $0, now: now) }
+            await MainActor.run { [weak self] in
+                guard let self, token == self.refreshToken else { return }
+                if let result {
+                    if chooseDefault {
+                        self.selectedRange = useYesterday ? .yesterday : .today
+                        self.hasAppliedDefaultRange = self.pendingStartupSync == nil
+                    }
+                    self.summary = result.summary
+                    self.dailyUsage = result.trend
+                    self.modelBreakdown = result.models
+                }
+                if let daily = first?.daily, let cards {
+                    self.allDailyUsage = daily
+                    self.panelCards = cards
+                    self.historyDay = day
+                }
+                self.rangeTask = nil
+                self.isLoading = self.isSyncing
+                let startSync = self.pendingStartupSync
+                self.pendingStartupSync = nil
+                startSync?()
+            }
         }
-        let todayS = summary(AppTime.trailingLocalDays(1, now: now))
-        let d7 = summary(AppTime.trailingLocalDays(7, now: now))
-        let d30 = summary(AppTime.trailingLocalDays(30, now: now))
-        let total = summary(AppTime.allUsage(through: now))
+    }
+
+    /// SQL already grouped these points by local calendar day and priced each
+    /// 30-minute bucket. Reuse the results for all four menu-bar periods.
+    nonisolated private static func panelCards(from days: [DailyPoint], now: Date) -> [PanelCard] {
+        let calendar = AppTime.localCalendar
+        func start(_ count: Int) -> String {
+            AppTime.localDayKey(for: calendar.date(byAdding: .day, value: 1 - count, to: now) ?? now)
+        }
+        let today = start(1)
+        let week = start(7)
+        let month = start(30)
+        let todayS = days.last { $0.date == today }
+        let d7 = days.filter { $0.date >= week }
+        let weekTokens = d7.reduce(UInt64(0)) { $0 + $1.total_tokens }
+        let monthTokens = days.filter { $0.date >= month }.reduce(UInt64(0)) { $0 + $1.total_tokens }
+        let totalTokens = days.reduce(UInt64(0)) { $0 + $1.total_tokens }
+        let totalCost = days.reduce(0.0) { $0 + $1.total_cost_usd }
         let isZh = Locale.current.language.languageCode?.identifier.hasPrefix("zh") ?? false
         let langCode = UserDefaults.standard.string(forKey: "appLanguage") ?? "system"
         let zh = langCode == "zh" || (langCode == "system" && isZh)
         return [
             PanelCard(title: zh ? "今天" : "Today", value: tvFormatTokens(todayS?.total_tokens ?? 0), subtitle: tvFormatCost(todayS?.total_cost_usd ?? 0)),
-            PanelCard(title: zh ? "7 天" : "7 Days", value: tvFormatTokens(d7?.total_tokens ?? 0), subtitle: "\(d7?.active_days ?? 0) \(zh ? "天活跃" : "active")"),
-            PanelCard(title: zh ? "30 天" : "30 Days", value: tvFormatTokens(d30?.total_tokens ?? 0), subtitle: "~\(tvFormatTokens((d30?.total_tokens ?? 0) / 30))\(zh ? "/天" : "/day")"),
-            PanelCard(title: zh ? "总计" : "Total", value: tvFormatTokens(total?.total_tokens ?? 0), subtitle: tvFormatCost(total?.total_cost_usd ?? 0)),
+            PanelCard(title: zh ? "7 天" : "7 Days", value: tvFormatTokens(weekTokens), subtitle: "\(d7.count) \(zh ? "天活跃" : "active")"),
+            PanelCard(title: zh ? "30 天" : "30 Days", value: tvFormatTokens(monthTokens), subtitle: "~\(tvFormatTokens(monthTokens / 30))\(zh ? "/天" : "/day")"),
+            PanelCard(title: zh ? "总计" : "Total", value: tvFormatTokens(totalTokens), subtitle: tvFormatCost(totalCost)),
         ]
     }
 
@@ -300,48 +338,42 @@ class UsageViewModel: ObservableObject {
     }
 
     func sync(showToast: Bool = false) {
-        guard !isLoading else { return }
-        #if DEBUG
-        if ProcessInfo.processInfo.environment["TV_SKIP_SYNC"] != nil {
-            refresh(); return
-        }
-        #endif
-        isLoading = true
-        let startTime = Date()
-        Task.detached { [weak self] in
-            let data = CoreBridge.shared.syncAll()
-            // Ensure at least 1s spinner so user perceives the sync
-            let elapsed = Date().timeIntervalSince(startTime)
-            if elapsed < 1.0 {
-                try? await Task.sleep(nanoseconds: UInt64((1.0 - elapsed) * 1_000_000_000))
-            }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.finishSync(data, showToast: showToast)
-                self.refresh()
-            }
-        }
+        runSync(rebuild: false, showToast: showToast)
     }
 
     func rebuildData() {
+        runSync(rebuild: true, showToast: true)
+    }
+
+    private func runSync(rebuild: Bool, showToast: Bool, onRebuilt: (() -> Void)? = nil) {
         guard !isLoading else { return }
+        #if DEBUG
+        if !rebuild && ProcessInfo.processInfo.environment["TV_SKIP_SYNC"] != nil {
+            refresh()
+            return
+        }
+        #endif
+        isSyncing = true
         isLoading = true
-        let startTime = Date()
-        Task.detached { [weak self] in
-            let data = CoreBridge.shared.rebuildAll()
-            let elapsed = Date().timeIntervalSince(startTime)
-            if elapsed < 1.0 {
-                try? await Task.sleep(nanoseconds: UInt64((1.0 - elapsed) * 1_000_000_000))
-            }
+        Task.detached(priority: .utility) { [weak self] in
+            let data = rebuild ? CoreBridge.shared.rebuildAll() : CoreBridge.shared.syncAll()
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.finishSync(data, showToast: true)
-                self.refresh()
+                self.isSyncing = false
+                let result = self.finishSync(data, showToast: showToast)
+                if rebuild && self.syncErrors.isEmpty { onRebuilt?() }
+                if !rebuild, !showToast, result?.records_added == 0, self.syncErrors.isEmpty,
+                   self.historyDay == AppTime.localDayKey(for: Date()), self.summary != nil {
+                    self.hasAppliedDefaultRange = true
+                    self.isLoading = self.rangeTask != nil
+                } else {
+                    self.refreshAll()
+                }
             }
         }
     }
 
-    private func finishSync(_ data: Data?, showToast: Bool) {
+    private func finishSync(_ data: Data?, showToast: Bool) -> SyncResult? {
         let result = data.flatMap { try? decoder.decode(SyncResult.self, from: $0) }
         syncErrors = result?.errors ?? [L10n.shared.toastUsageSyncFailed]
         if syncErrors.isEmpty {
@@ -350,6 +382,7 @@ class UsageViewModel: ObservableObject {
         } else {
             ToastCenter.shared.error(L10n.shared.toastUsageSyncFailed)
         }
+        return result
     }
 
     private func dateRange(for range: TimeRange) -> (String, String) {

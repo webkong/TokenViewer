@@ -167,6 +167,57 @@ pub extern "C" fn tt_init(db_path: *const c_char) -> *mut CoreHandle {
     }
 }
 
+/// Owned by the scan queue. Never aliases the mutable Skills or Device Sync state.
+pub struct ScanHandle {
+    db: Database,
+    home_dir: PathBuf,
+}
+
+/// # Safety
+/// Called once during initialization with a live, exclusively accessed core.
+#[no_mangle]
+pub unsafe extern "C" fn tt_scan_open(handle: *const CoreHandle) -> *mut ScanHandle {
+    let Some(core) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(db) = Database::open_scanner(&core.db_path) else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(ScanHandle {
+        db,
+        home_dir: core.home_dir.clone(),
+    }))
+}
+
+/// # Safety
+/// The caller must serialize all uses of the handle returned by tt_scan_open.
+#[no_mangle]
+pub unsafe extern "C" fn tt_scan_usage(handle: *mut ScanHandle, rebuild: i32) -> *mut c_char {
+    let Some(scan) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    run_usage_scan(&scan.db, &scan.home_dir, rebuild != 0)
+}
+
+/// # Safety
+/// Same as tt_scan_usage.
+#[no_mangle]
+pub unsafe extern "C" fn tt_scan_sessions(handle: *mut ScanHandle) -> *mut c_char {
+    let Some(scan) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    run_session_scan(&scan.db, &scan.home_dir)
+}
+
+/// # Safety
+/// Release the scanner exactly once after draining all outstanding scans.
+#[no_mangle]
+pub unsafe extern "C" fn tt_scan_close(handle: *mut ScanHandle) {
+    if !handle.is_null() {
+        unsafe { drop(Box::from_raw(handle)) };
+    }
+}
+
 /// Sync all agents. `providers_synced` remains as a compatibility alias.
 ///
 /// # Safety
@@ -177,7 +228,15 @@ pub extern "C" fn tt_sync_all(handle: *mut CoreHandle) -> *mut c_char {
         Some(h) => h,
         None => return std::ptr::null_mut(),
     };
-    let result = sync::sync_all(&handle.db, &handle.home_dir);
+    run_usage_scan(&handle.db, &handle.home_dir, false)
+}
+
+fn run_usage_scan(db: &Database, home: &Path, rebuild: bool) -> *mut c_char {
+    let result = if rebuild {
+        sync::rebuild_all(db, home)
+    } else {
+        sync::sync_all(db, home)
+    };
     let json = serde_json::json!({
         "agents_synced": result.agents_synced,
         "providers_synced": result.agents_synced,
@@ -265,14 +324,7 @@ pub extern "C" fn tt_rebuild_all(handle: *mut CoreHandle) -> *mut c_char {
         None => return std::ptr::null_mut(),
     };
 
-    let result = sync::rebuild_all(&handle.db, &handle.home_dir);
-    let json = serde_json::json!({
-        "agents_synced": result.agents_synced,
-        "providers_synced": result.agents_synced,
-        "records_added": result.records_added,
-        "errors": result.errors,
-    });
-    to_json_cstring(&json)
+    run_usage_scan(&handle.db, &handle.home_dir, true)
 }
 
 /// Get agent status. Returns JSON array of agent info.
@@ -309,6 +361,133 @@ pub extern "C" fn tt_get_agent_status(handle: *mut CoreHandle) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn tt_get_provider_status(handle: *mut CoreHandle) -> *mut c_char {
     tt_get_agent_status(handle)
+}
+
+/// Read requests never borrow the writer handle. Each call owns its WAL snapshot.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReadRequest {
+    Dashboard {
+        from: String,
+        to: String,
+        hourly: bool,
+        source: String,
+        history: Option<[String; 2]>,
+    },
+    Sessions {
+        source: String,
+        offset: i32,
+        limit: i32,
+    },
+    SessionCount {
+        source: String,
+    },
+    SessionSources,
+    HistoryDetails,
+}
+
+fn read_snapshot(db: &Database, request: ReadRequest) -> rusqlite::Result<*mut c_char> {
+    let _snapshot = db.conn().unchecked_transaction()?;
+    Ok(match request {
+        ReadRequest::Sessions {
+            source,
+            offset,
+            limit,
+        } => to_json_cstring(&db.list_sessions(Some(&source), offset.into(), limit.into())?),
+        ReadRequest::SessionCount { source } => {
+            let count = db.count_sessions(Some(&source))?;
+            to_json_cstring(&serde_json::json!({ "count": count }))
+        }
+        ReadRequest::HistoryDetails => {
+            let projects = db.query_project_usage()?;
+            let heatmap = db.query_heatmap(53)?;
+            to_json_cstring(&serde_json::json!({ "projects": projects, "heatmap": heatmap }))
+        }
+        ReadRequest::SessionSources => to_json_cstring(&db.list_session_sources()?),
+        ReadRequest::Dashboard {
+            from,
+            to,
+            hourly,
+            source,
+            history,
+        } => {
+            let mut summary = db.query_summary(&from, &to)?;
+            let mut models = db.query_model_breakdown(&from, &to)?;
+            let mut trend = if hourly {
+                db.query_hourly_for_source(&from, &to, &source)?
+            } else {
+                db.query_daily_for_source(&from, &to, &source)?
+            };
+            let mut daily = history
+                .as_ref()
+                .map(|[start, end]| db.query_daily(start, end))
+                .transpose()?;
+            let mut by_model = HashMap::new();
+            let mut by_period = HashMap::new();
+            let mut by_day = HashMap::new();
+            let (start, end) = history
+                .as_ref()
+                .map(|[a, b]| (a.min(&from), b.max(&to)))
+                .unwrap_or((&from, &to));
+            // Price each half-hour bucket once, even when the selected range
+            // overlaps the all-time cards and daily details.
+            for row in db.bucket_records(start, end)? {
+                let cost = crate::pricing::compute_row_cost(&row);
+                if let Some([a, b]) = &history {
+                    if a <= &row.hour_start && &row.hour_start < b {
+                        if let Some(day) = local_date(&row.hour_start) {
+                            *by_day.entry(day).or_insert(0.0) += cost;
+                        }
+                    }
+                }
+                if row.hour_start < from || row.hour_start >= to {
+                    continue;
+                }
+                summary.total_cost_usd += cost;
+                if source.is_empty() || row.source == source {
+                    let key = if hourly {
+                        local_hour(&row.hour_start)
+                    } else {
+                        local_date(&row.hour_start)
+                    };
+                    if let Some(key) = key {
+                        *by_period.entry(key).or_insert(0.0) += cost;
+                    }
+                }
+                *by_model.entry((row.source, row.model)).or_insert(0.0) += cost;
+            }
+            for model in &mut models {
+                model.total_cost_usd = by_model
+                    .remove(&(model.source.clone(), model.model.clone()))
+                    .unwrap_or_default();
+            }
+            for point in &mut trend {
+                point.total_cost_usd = by_period.remove(&point.date).unwrap_or_default();
+            }
+            for point in daily.iter_mut().flatten() {
+                point.total_cost_usd = by_day.remove(&point.date).unwrap_or_default();
+            }
+            to_json_cstring(&serde_json::json!({
+                "summary": summary, "models": models, "trend": trend, "daily": daily,
+            }))
+        }
+    })
+}
+
+/// # Safety
+/// Both pointers must be valid NUL-terminated UTF-8 strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn tt_read_snapshot(path: *const c_char, json: *const c_char) -> *mut c_char {
+    if path.is_null() || json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let result = (|| {
+        let path = Path::new(unsafe { CStr::from_ptr(path) }.to_str().ok()?);
+        let request = serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).ok()?;
+        let db = Database::open_read_only(path).ok()?;
+        read_snapshot(&db, request).ok()
+    })();
+    result.unwrap_or(std::ptr::null_mut())
 }
 
 /// Query usage summary for a date range. Returns JSON string (caller must free with tt_free_string).
@@ -851,6 +1030,15 @@ mod skills_scan_tests {
         fs::create_dir_all(system_dir.join("imagegen")).unwrap();
 
         assert!(is_agent_built_in_skill("codex", &skills_path, &skill_dir));
+    }
+}
+
+/// Startup metadata only. Installation checks run off the UI thread.
+#[no_mangle]
+pub extern "C" fn tt_agent_metadata(handle: *mut CoreHandle) -> *mut c_char {
+    match unsafe { handle.as_ref() } {
+        Some(h) => to_json_cstring(&h.skills.registry.all()),
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -1944,7 +2132,11 @@ pub extern "C" fn tt_sessions_scan(handle: *mut CoreHandle) -> *mut c_char {
         Some(h) => h,
         None => return to_json_cstring(&serde_json::json!({"ok": false, "error": "Null handle"})),
     };
-    match crate::sessions::scan_and_store(&handle.db, &handle.home_dir) {
+    run_session_scan(&handle.db, &handle.home_dir)
+}
+
+fn run_session_scan(db: &Database, home: &Path) -> *mut c_char {
+    match crate::sessions::scan_and_store(db, home) {
         Ok(count) => to_json_cstring(&serde_json::json!({"ok": true, "count": count})),
         Err(e) => to_json_cstring(&serde_json::json!({"ok": false, "error": e})),
     }

@@ -25,32 +25,57 @@ private struct SetPricingResponse: Codable {
 }
 
 /// Swift wrapper around the Rust FFI core.
-/// All FFI calls are serialized through a private queue so the Rust handle is
+/// Calls using the mutable Rust handle are serialized so the handle is
 /// never accessed concurrently from the main thread and background sync tasks.
 final class CoreBridge: @unchecked Sendable {
     static let shared = CoreBridge()
 
+    private let dbPath: String
     private var handle: OpaquePointer?
     private let queue = DispatchQueue(label: "com.tokenviewer.core")
 
+    // Scans own a second connection. Operations touching both domains (Device
+    // Sync, shutdown) always enter scanQueue first, then the mutable core queue.
+    private let scanQueue = DispatchQueue(label: "com.tokenviewer.scans", qos: .utility)
+    private var scanner: OpaquePointer?
+
     private init() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let dbPath = "\(home)/.tokenviewer/data.db"
+        dbPath = "\(home)/.tokenviewer/data.db"
         handle = tt_init(dbPath)
+        scanner = tt_scan_open(handle)
     }
 
     var isReady: Bool { queue.sync { handle != nil } }
 
     /// Explicitly tear down the Rust handle (flushes SQLite WAL). Call on app quit.
     func shutdown() {
-        queue.sync {
-            if let h = handle { tt_destroy(h) }
-            handle = nil
+        scanQueue.sync {
+            if let scanner { tt_scan_close(scanner) }
+            scanner = nil
+            queue.sync {
+                if let h = handle { tt_destroy(h) }
+                handle = nil
+            }
+        }
+    }
+
+    private func scan(
+        _ operation: (OpaquePointer) -> UnsafeMutablePointer<CChar>?,
+        fallback: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
+    ) -> Data? {
+        scanQueue.sync {
+            // A second connection can fail under resource pressure. Preserve
+            // the original serialized path in that case.
+            guard let scanner else { return call(fallback) }
+            guard let ptr = operation(scanner) else { return nil }
+            defer { tt_free_string(ptr) }
+            return Data(bytes: ptr, count: strlen(ptr))
         }
     }
 
     func syncAll() -> Data? {
-        call { tt_sync_all($0) }
+        scan({ tt_scan_usage($0, 0) }, fallback: tt_sync_all)
     }
 
     func getCodexHomes(force: Bool = false) -> [CodexHomeInfo] {
@@ -63,8 +88,10 @@ final class CoreBridge: @unchecked Sendable {
     func setCodexAdditionalHomes(_ paths: [String]) -> Result<[CodexHomeInfo], Error> {
         guard let payload = try? JSONEncoder().encode(paths),
               let json = String(data: payload, encoding: .utf8),
-              let data = call({ handle in
-                  json.withCString { tt_set_codex_additional_homes(handle, $0) }
+              let data = scanQueue.sync(execute: {
+                  call { handle in
+                      json.withCString { tt_set_codex_additional_homes(handle, $0) }
+                  }
               }) else {
             return .failure(CoreBridgeError.invalidResponse)
         }
@@ -87,7 +114,7 @@ final class CoreBridge: @unchecked Sendable {
         let data: Data? = queue.sync {
             guard let ptr = json.withCString({ tt_set_pricing($0) }) else { return nil }
             defer { tt_free_string(ptr) }
-            return String(cString: ptr).data(using: .utf8)
+            return Data(bytes: ptr, count: strlen(ptr))
         }
         guard let data else { return .failure(CoreBridgeError.invalidResponse) }
         guard let response = try? JSONDecoder().decode(SetPricingResponse.self, from: data) else {
@@ -100,59 +127,56 @@ final class CoreBridge: @unchecked Sendable {
     }
 
     func rebuildAll() -> Data? {
-        call { tt_rebuild_all($0) }
+        scan({ tt_scan_usage($0, 1) }, fallback: tt_rebuild_all)
     }
 
     func getAgentStatus() -> Data? {
         call { tt_get_agent_status($0) }
     }
 
-    func querySummary(from: String, to: String) -> Data? {
-        call { tt_query_summary($0, from, to) }
+    func agentMetadata() -> Data? {
+        call { tt_agent_metadata($0) }
     }
 
-    func queryDaily(from: String, to: String) -> Data? {
-        call { tt_query_daily($0, from, to) }
+    /// Only the immutable path crosses this boundary. Rust opens a private
+    /// read-only connection so a parser or session scan cannot block the read.
+    private func readSnapshot(_ request: [String: Any]) -> Data? {
+        guard let json = try? JSONSerialization.data(withJSONObject: request),
+              let ptr = tt_read_snapshot(dbPath, String(decoding: json, as: UTF8.self)) else { return nil }
+        defer { tt_free_string(ptr) }
+        return Data(bytes: ptr, count: strlen(ptr))
     }
 
-    func queryHourly(from: String, to: String) -> Data? {
-        call { tt_query_hourly($0, from, to) }
+    func dashboard(from: String, to: String, hourly: Bool, source: String, history: UsageQueryRange?) -> Data? {
+        var request: [String: Any] = [
+            "kind": "dashboard", "from": from, "to": to, "hourly": hourly, "source": source
+        ]
+        if let history { request["history"] = [history.from, history.to] }
+        return readSnapshot(request)
     }
 
-    func queryAgentTrend(from: String, to: String, source: String, hourly: Bool) -> Data? {
-        call { tt_query_agent_trend($0, from, to, source, hourly ? 1 : 0) }
-    }
-
-    func queryModelBreakdown(from: String, to: String) -> Data? {
-        call { tt_query_model_breakdown($0, from, to) }
-    }
-
-    func queryProjectUsage() -> Data? {
-        call { tt_query_project_usage($0) }
-    }
-
-    func queryHeatmap(weeks: Int32 = 52) -> Data? {
-        call { tt_query_heatmap($0, weeks) }
+    func historyDetails() -> Data? {
+        readSnapshot(["kind": "history_details"])
     }
 
     // MARK: Sessions
 
     func sessionsScan() -> Data? {
-        call { tt_sessions_scan($0) }
+        scan(tt_scan_sessions, fallback: tt_sessions_scan)
     }
 
     func sessionsList(source: String, offset: Int32, limit: Int32) -> Data? {
-        call { tt_sessions_list($0, source, offset, limit) }
+        readSnapshot(["kind": "sessions", "source": source, "offset": offset, "limit": limit])
     }
 
     func sessionsCount(source: String) -> Int {
-        guard let data = call({ tt_sessions_count($0, source) }) else { return 0 }
+        guard let data = readSnapshot(["kind": "session_count", "source": source]) else { return 0 }
         struct Count: Codable { let count: Int }
         return (try? JSONDecoder().decode(Count.self, from: data))?.count ?? 0
     }
 
     func sessionsSources() -> [String] {
-        guard let data = call({ tt_sessions_sources($0) }) else { return [] }
+        guard let data = readSnapshot(["kind": "session_sources"]) else { return [] }
         return (try? JSONDecoder().decode([String].self, from: data)) ?? []
     }
 
@@ -168,24 +192,18 @@ final class CoreBridge: @unchecked Sendable {
         queue.sync {
             guard let h = handle, let ptr = body(h) else { return nil }
             defer { tt_free_string(ptr) }
-            return String(cString: ptr).data(using: .utf8)
+            return Data(bytes: ptr, count: strlen(ptr))
         }
     }
 
-    /// Run a blocking FFI call on the same serial queue as synchronous calls.
-    /// The opaque handle is scoped to the queue closure and is never captured
-    /// by the async task or returned across the concurrency boundary.
+    /// Device Sync may replace both usage and Skills. Serialize it with both
+    /// queues, while ordinary Skills reads remain independent of log scans.
     func callAsync(
         _ body: @escaping @Sendable (OpaquePointer) -> UnsafeMutablePointer<CChar>?
     ) async -> Data? {
         await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self, let h = self.handle, let ptr = body(h) else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                defer { tt_free_string(ptr) }
-                continuation.resume(returning: String(cString: ptr).data(using: .utf8))
+            scanQueue.async { [self] in
+                continuation.resume(returning: call(body))
             }
         }
     }

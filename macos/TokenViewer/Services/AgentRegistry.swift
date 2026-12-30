@@ -28,7 +28,7 @@ final class AgentRegistry: ObservableObject {
 
     private init() {}
 
-    /// Load agent data from the Rust core via `skillsListAgents()`.
+    /// Load agent data from the Rust core without running installation checks.
     /// Idempotent after success; failed attempts remain retryable.
     func loadIfNeeded() {
         guard !loaded else { return }
@@ -136,26 +136,28 @@ final class AgentRegistry: ObservableObject {
 
     /// Refresh install status through the Rust core and publish one consistent agent snapshot.
     ///
-    /// The Rust endpoint deliberately bypasses the 1-hour status cache (it is
-    /// the explicit refresh path), so collapse redundant triggers — Settings
-    /// fires `.onAppear` for both the window and the skills section — with a
-    /// short in-memory debounce instead of re-spawning `which` for every agent
-    /// on each one.
-    func refreshInstallStatus() {
+    /// Let Rust reuse its one-hour cache. Missing or expired entries are
+    /// detected off-main. Settings can still request an explicit rescan.
+    func refreshInstallStatus(force: Bool = false) {
         let now = Date()
-        if let last = lastInstallRefreshAt, now.timeIntervalSince(last) < 5 {
+        if !force, let last = lastInstallRefreshAt, now.timeIntervalSince(last) < 5 {
             return
         }
         lastInstallRefreshAt = now
 
         Task.detached {
-            var installMap: [String: Bool] = [:]
-            if let detectData = CoreBridge.shared.skillsDetectInstalled(),
-               let detected = try? JSONDecoder().decode([String: Bool].self, from: detectData) {
-                installMap = detected
+            let finalInstallMap: [String: Bool]
+            if force {
+                guard let data = CoreBridge.shared.skillsDetectInstalled(),
+                      let detected = try? JSONDecoder().decode([String: Bool].self, from: data) else { return }
+                finalInstallMap = detected
+            } else {
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                guard let data = CoreBridge.shared.skillsListAgents(),
+                      let snapshot = try? decoder.decode([AgentConfig].self, from: data) else { return }
+                finalInstallMap = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.source, $0.isInstalled) })
             }
-
-            let finalInstallMap = installMap
             await MainActor.run {
                 self.installStatus = finalInstallMap
                 self.applyInstallStatus(finalInstallMap)
@@ -167,7 +169,7 @@ final class AgentRegistry: ObservableObject {
     // MARK: - Load
 
     private func loadFromRust() -> Bool {
-        guard let data = CoreBridge.shared.skillsListAgents() else { return false }
+        guard let data = CoreBridge.shared.agentMetadata() else { return false }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let decoded = try? decoder.decode([AgentConfig].self, from: data) else { return false }

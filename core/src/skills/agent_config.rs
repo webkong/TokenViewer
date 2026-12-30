@@ -377,7 +377,7 @@ pub fn expand_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 /// Detect which agents are installed. Two strategies are OR'ed:
-/// 1. CLI check: if detect_cmd is set, run `which <cmd>` (fast, ms-level)
+/// 1. CLI check: search PATH and known GUI install locations for executable files.
 /// 2. Presence check: inspect product-specific runtime/config artifacts for
 ///    agents without a CLI, or when the CLI binary is not on PATH.
 ///
@@ -515,7 +515,14 @@ fn agent_presence_paths(agent: &AgentConfig, home: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Check if a command exists on PATH with a 3-second timeout.
+/// macOS already checks every PATH entry below. Spawning another process
+/// for each absent CLI adds a 100 ms polling delay per batch of misses.
+#[cfg(target_os = "macos")]
+fn is_command_on_path(cmd: &str) -> bool {
+    command_exists_in_search_paths(cmd)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn is_command_on_path(cmd: &str) -> bool {
     if command_exists_in_search_paths(cmd) {
         return true;
@@ -555,8 +562,7 @@ fn is_command_on_path(cmd: &str) -> bool {
 }
 
 /// GUI apps launched by Finder inherit a minimal PATH that excludes Homebrew
-/// and user-local bin directories. Search those deterministic locations before
-/// falling back to `which`, so release builds detect the same CLIs as a shell.
+/// and user-local bin directories. Search those locations alongside PATH.
 fn command_exists_in_search_paths(cmd: &str) -> bool {
     let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -656,8 +662,10 @@ pub fn detect_installed_agents_cached(
     force: bool,
 ) -> Vec<(String, bool)> {
     if !force {
-        if let Some(cached) = load_install_cache(config_dir) {
-            // Merge cached status with current agent list.
+        // A newly registered Agent needs detection even within the cache TTL.
+        if let Some(cached) = load_install_cache(config_dir)
+            .filter(|map| agents.iter().all(|agent| map.contains_key(&agent.source)))
+        {
             return agents
                 .iter()
                 .map(|p| {

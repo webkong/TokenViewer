@@ -82,14 +82,15 @@ final class SkillManagerViewModel: ObservableObject {
     private let decoder = JSONDecoder()
     private var lastRefreshAt: Date?
     private var refreshGeneration = 0
+    private var refreshTask: Task<Void, Never>?
 
     private init() {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
     }
 
     func refreshIfNeeded(maxAge: TimeInterval = 30) {
-        if !skills.isEmpty,
-           let lastRefreshAt,
+        guard !isLoading else { return }
+        if let lastRefreshAt,
            Date().timeIntervalSince(lastRefreshAt) < maxAge {
             return
         }
@@ -104,10 +105,12 @@ final class SkillManagerViewModel: ObservableObject {
         let enabled = enabledAgentSet
         let cachedAgents = AgentRegistry.shared.skillAgents
 
-        Task.detached {
+        refreshTask?.cancel()
+        refreshTask = Task.detached {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let agentsData = CoreBridge.shared.skillsListAgents()
+            guard !Task.isCancelled else { return }
             let agents = (try? decoder.decode([AgentConfig].self, from: agentsData ?? Data())) ?? cachedAgents
             let agentIDs = agents
                 .map(\.source)
@@ -115,7 +118,17 @@ final class SkillManagerViewModel: ObservableObject {
             let payload = try? JSONEncoder().encode(["agent_ids": agentIDs])
             let skillsData = payload.flatMap(CoreBridge.shared.skillsListForAgents)
                 ?? CoreBridge.shared.skillsList()
-            let skills = (try? decoder.decode([SkillEntry].self, from: skillsData ?? Data())) ?? []
+            guard !Task.isCancelled else { return }
+            guard let skillsData, let skills = try? decoder.decode([SkillEntry].self, from: skillsData) else {
+                await MainActor.run {
+                    guard generation == self.refreshGeneration else { return }
+                    self.isLoading = false
+                    self.lastRefreshAt = nil
+                    self.errorMessage = L10n.shared.skillOperationFailed
+                    if showToast { ToastCenter.shared.error(L10n.shared.skillOperationFailed) }
+                }
+                return
+            }
             await SkillPreviewCache.shared.invalidate()
 
             await MainActor.run {
@@ -358,7 +371,6 @@ final class SkillManagerViewModel: ObservableObject {
                 if let resultData,
                    let result = try? JSONDecoder().decode(SkillOperationResult.self, from: resultData),
                    result.ok {
-                    AgentRegistry.shared.reload()
                     self.refresh()
                     ToastCenter.shared.success(L10n.shared.toastReset)
                 } else {
@@ -377,7 +389,6 @@ final class SkillManagerViewModel: ObservableObject {
                 if let resultData,
                    let result = try? JSONDecoder().decode(SkillOperationResult.self, from: resultData),
                    result.ok {
-                    AgentRegistry.shared.reload()
                     self.refresh()
                     ToastCenter.shared.success(L10n.shared.toastSaved)
                 } else {
@@ -463,22 +474,18 @@ final class SkillManagerViewModel: ObservableObject {
     }
 
     func refreshGitConnectivity(completion: (() -> Void)? = nil) {
-        guard applyStoredGitConfig(showErrorToast: false) else {
-            gitConnectivity = nil
-            completion?()
-            return
-        }
-
-        Task.detached {
-            let data = CoreBridge.shared.skillsGitConnectivity()
-            await MainActor.run {
-                self.gitConnectivity = try? self.decoder.decode(SkillGitConnectivity.self, from: data ?? Data())
-                completion?()
+        Task {
+            defer { completion?() }
+            guard await applyStoredGitConfig(showErrorToast: false) else {
+                gitConnectivity = nil
+                return
             }
+            let data = await Task.detached { CoreBridge.shared.skillsGitConnectivity() }.value
+            gitConnectivity = try? decoder.decode(SkillGitConnectivity.self, from: data ?? Data())
         }
     }
 
-    func applyStoredGitConfig(showErrorToast: Bool = true) -> Bool {
+    private func applyStoredGitConfig(showErrorToast: Bool) async -> Bool {
         let defaults = UserDefaults.standard
         let providerRaw = defaults.string(forKey: "syncProvider") ?? "GitHub"
         let platform: String
@@ -493,11 +500,11 @@ final class SkillManagerViewModel: ObservableObject {
         }
 
         let remoteURL = defaults.string(forKey: "syncRepoURL") ?? ""
-        let token = KeychainManager.shared.gitToken(for: platform) ?? ""
+        let token = await Task.detached { KeychainManager.shared.gitToken(for: platform) ?? "" }.value
         let userName = defaults.string(forKey: "syncGitUserName") ?? ""
         let userEmail = defaults.string(forKey: "syncGitUserEmail") ?? ""
         let gitBranch = defaults.string(forKey: "syncGitBranch") ?? "main"
-        return applyGitConfig(
+        return await applyGitConfig(
             remoteURL: remoteURL,
             platform: platform,
             token: token,
@@ -516,7 +523,7 @@ final class SkillManagerViewModel: ObservableObject {
         userName: String = "",
         userEmail: String = "",
         showErrorToast: Bool = true
-    ) -> Bool {
+    ) async -> Bool {
         let trimmedURL = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBranch = gitBranch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -537,7 +544,7 @@ final class SkillManagerViewModel: ObservableObject {
             "user_email": trimmedUserEmail,
         ])
         guard let payload,
-              let resultData = CoreBridge.shared.skillsSetGitConfig(payload),
+              let resultData = await Task.detached(operation: { CoreBridge.shared.skillsSetGitConfig(payload) }).value,
               let result = try? decoder.decode(SkillOperationResult.self, from: resultData),
               result.ok
         else {
@@ -560,16 +567,14 @@ final class SkillManagerViewModel: ObservableObject {
     ) {
         Task.detached {
             if let remoteURL, let platform, let token {
-                let configured = await MainActor.run {
-                    self.applyGitConfig(
-                        remoteURL: remoteURL,
-                        platform: platform,
-                        token: token,
-                        gitBranch: gitBranch,
-                        userName: userName ?? "",
-                        userEmail: userEmail ?? ""
-                    )
-                }
+                let configured = await self.applyGitConfig(
+                    remoteURL: remoteURL,
+                    platform: platform,
+                    token: token,
+                    gitBranch: gitBranch,
+                    userName: userName ?? "",
+                    userEmail: userEmail ?? ""
+                )
                 guard configured else { return }
             }
             await MainActor.run {
@@ -605,16 +610,14 @@ final class SkillManagerViewModel: ObservableObject {
     ) {
         Task.detached {
             if let remoteURL, let platform, let token {
-                let configured = await MainActor.run {
-                    self.applyGitConfig(
-                        remoteURL: remoteURL,
-                        platform: platform,
-                        token: token,
-                        gitBranch: gitBranch,
-                        userName: userName ?? "",
-                        userEmail: userEmail ?? ""
-                    )
-                }
+                let configured = await self.applyGitConfig(
+                    remoteURL: remoteURL,
+                    platform: platform,
+                    token: token,
+                    gitBranch: gitBranch,
+                    userName: userName ?? "",
+                    userEmail: userEmail ?? ""
+                )
                 guard configured else { return }
             }
             await MainActor.run {

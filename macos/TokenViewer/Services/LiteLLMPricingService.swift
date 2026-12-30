@@ -79,7 +79,7 @@ final class LiteLLMPricingService {
         let raw = String(data: json, encoding: .utf8) ?? ""
         guard case .success = CoreBridge.shared.setPricing(raw) else { return }
         await MainActor.run {
-            UsageViewModel.shared.refresh()
+            UsageViewModel.shared.refreshPrices()
         }
     }
 

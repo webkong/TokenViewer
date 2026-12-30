@@ -42,7 +42,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // the master key can invoke macOS Keychain authentication; vault
             // credentials are restored only for an explicit sync or recovery.
             do {
-                _ = try await deviceSyncCoordinator.recoverPendingApply()
+                let recovery = try await deviceSyncCoordinator.recoverPendingApply()
+                if recovery.recovered > 0 { UsageViewModel.shared.refreshAll() }
             } catch {
                 if !deviceSyncCoordinator.isRecoveryBlocked {
                     deviceSyncCoordinator.markRecoveryBlocked(error)
@@ -53,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentRegistry.shared.refreshInstallStatus()
         LimitsVisibilityStore.load()
         seedLimitsVisibilityDefaultAfterDetection()
-        rebuildIfVersionChanged()
+        startUsageSync()
         ThemeManager.shared.apply()
         LiteLLMPricingService.shared.start()
         statusBarController = StatusBarController.shared
@@ -67,21 +68,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func rebuildIfVersionChanged() {
+    private func startUsageSync() {
         let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
         let lastVersion = UserDefaults.standard.string(forKey: "lastDataVersion")
         let lastParserRevision = UserDefaults.standard.integer(forKey: "lastParserDataRevision")
-        if lastVersion != currentVersion || lastParserRevision != Self.parserDataRevision {
-            guard let data = CoreBridge.shared.rebuildAll(),
-                  let result = try? JSONDecoder().decode(SyncResult.self, from: data),
-                  result.errors.isEmpty else {
-                return
-            }
+        if lastVersion != currentVersion {
+            migrateLimitsVisibility()
             UserDefaults.standard.set(currentVersion, forKey: "lastDataVersion")
+        }
+        // Only parser semantics require replaying raw logs. UI-only releases
+        // retain incremental checkpoints, and failed replays retry next launch.
+        UsageViewModel.shared.start(rebuild: lastParserRevision != Self.parserDataRevision) {
             UserDefaults.standard.set(Self.parserDataRevision, forKey: "lastParserDataRevision")
-            if lastVersion != currentVersion {
-                migrateLimitsVisibility()
-            }
         }
     }
 

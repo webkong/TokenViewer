@@ -61,8 +61,7 @@ struct PopoverView: View {
             // the popover's range picker doesn't offer it, so fall back to a safe
             // default if the user left Custom selected there.
             if viewModel.selectedRange == .custom {
-                viewModel.selectedRange = .week
-                viewModel.refresh()
+                viewModel.selectRange(.week)
             }
         }
         .onChange(of: popoverHeight) { onHeightChange?($0) }
@@ -198,7 +197,7 @@ struct PopoverView: View {
             HStack {
                 sectionHeader(l10n.trend)
                 Spacer()
-                Picker("", selection: $viewModel.selectedRange) {
+                Picker("", selection: Binding(get: { viewModel.selectedRange }, set: viewModel.selectRange)) {
                     // Custom uses a date-range picker that doesn't fit the popover's
                     // fixed width — only offered in the full Dashboard window.
                     ForEach(UsageViewModel.TimeRange.allCases.filter { $0 != .custom }, id: \.self) {
@@ -206,7 +205,6 @@ struct PopoverView: View {
                     }
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 220).controlSize(.mini)
-                .onChange(of: viewModel.selectedRange) { viewModel.refresh() }
             }
             TrendChartView(
                 data: viewModel.dailyUsage,

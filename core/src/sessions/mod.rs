@@ -199,24 +199,29 @@ pub fn scan_and_store(db: &Database, home: &Path) -> Result<usize, String> {
     scan_gemini(home, &mut cursor, &mut sessions, &mut all_ids);
     scan_hermes(home, &mut sessions, &mut all_ids);
 
-    let mut upserted = 0usize;
+    // Keep filesystem walks outside the write transaction. Readers see either
+    // the previous session index or the entire new one, cursor included.
+    let tx = db
+        .conn()
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
     for session in &sessions {
-        if db.upsert_session(session).is_ok() {
-            upserted += 1;
-        }
+        db.upsert_session(session).map_err(|e| e.to_string())?;
     }
 
     // Drop rows whose source file no longer exists (moved/rotated/deleted),
     // scoped to the sources this scanner owns.
-    let _ = db.prune_sessions(
+    db.prune_sessions(
         &[
             "claude", "codex", "grok", "opencode", "kiro", "copilot", "gemini", "hermes",
         ],
         &all_ids,
-    );
-
-    let _ = db.set_setting(CURSOR_KEY, &cursor.to_json());
-    Ok(upserted)
+    )
+    .map_err(|e| e.to_string())?;
+    db.set_setting(CURSOR_KEY, &cursor.to_json())
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(sessions.len())
 }
 
 // --- Claude Code ----------------------------------------------------------

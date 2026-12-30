@@ -11,7 +11,6 @@ final class MainWindowRouter: ObservableObject {
 }
 
 struct MainWindowView: View {
-    @ObservedObject private var viewModel = UsageViewModel.shared
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var router = MainWindowRouter.shared
 
@@ -24,11 +23,6 @@ struct MainWindowView: View {
         .frame(minWidth: 900, minHeight: 640)
         .clearInitialFocus(trigger: router.selectedTab)
         .clearFocusOnOutsideClick()
-        .task {
-            // Warm cached rows and scan asynchronously while the user is still
-            // on the initial tab, so the first Sessions switch is cache-first.
-            SessionsViewModel.shared.start()
-        }
     }
 
     private var mainTabBar: some View {
@@ -83,7 +77,7 @@ struct MainWindowView: View {
         case "about":
             AboutView()
         default:
-            UsageView(viewModel: viewModel)
+            UsageView(viewModel: .shared)
         }
     }
 }
